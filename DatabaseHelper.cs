@@ -1,126 +1,65 @@
-using System.Data;
-using System.Text;
+﻿using System.Data;
 using Microsoft.Data.Sqlite;
 
 namespace ScientificArticlesDBAdmin;
 
 public static class DatabaseHelper
 {
-    private static string ConnectionString => $"Data Source={AppData.DatabasePath}";
-
-    public static void CreateDatabaseWithFakeData()
+    private static string ConnectionString()
     {
-        var directory = Path.GetDirectoryName(AppData.DatabasePath);
-        if (!string.IsNullOrWhiteSpace(directory) && !Directory.Exists(directory))
-            Directory.CreateDirectory(directory);
+        SqliteConnectionStringBuilder settings = new SqliteConnectionStringBuilder();
+        settings.DataSource = AppData.DatabasePath;
+        settings.ForeignKeys = true;
+        return settings.ToString();
+    }
 
-        if (File.Exists(AppData.DatabasePath))
-            File.Delete(AppData.DatabasePath);
-
-        using var connection = new SqliteConnection(ConnectionString);
+    public static void CreateDatabase()
+    {
+        string script = File.ReadAllText(AppData.ScriptPath);
+        Directory.CreateDirectory(Path.GetDirectoryName(AppData.DatabasePath) ?? AppContext.BaseDirectory);
+        using SqliteConnection connection = new SqliteConnection(ConnectionString());
         connection.Open();
-        EnableForeignKeys(connection);
 
-        using (var command = connection.CreateCommand())
-        {
-            command.CommandText = GetSchemaSql();
-            command.ExecuteNonQuery();
-        }
-
-        using var transaction = connection.BeginTransaction();
-        SeedMagazines(connection, transaction);
-        SeedScientificFields(connection, transaction);
-        SeedAuthors(connection, transaction);
-        SeedStates(connection, transaction);
+        // Если загрузка примеров прервётся, старые записи останутся на месте.
+        using SqliteTransaction transaction = connection.BeginTransaction();
+        using SqliteCommand command = connection.CreateCommand();
+        command.Transaction = transaction;
+        command.CommandText = @"
+DROP TABLE IF EXISTS State;
+DROP TABLE IF EXISTS Author;
+DROP TABLE IF EXISTS Scientific;
+DROP TABLE IF EXISTS Magazine;
+" + script;
+        command.ExecuteNonQuery();
         transaction.Commit();
     }
 
-    public static DataTable GetArticles(
-        string? author = null,
-        string? academicTitle = null,
-        int? minRating = null,
-        int? maxRating = null,
-        string? magazine = null)
+    public static DataTable GetArticles(string author, string academicTitle, int minRating, int maxRating, string journal)
     {
-        using var connection = new SqliteConnection(ConnectionString);
-        connection.Open();
-
-        var sql = new StringBuilder(@"
-SELECT
-    MIN(s.ArticleID) AS 'ID',
-    s.Title AS 'Название статьи',
-    s.PublicationDate AS 'Дата публикации',
-    s.Rating AS 'Рейтинг',
-    m.Name AS 'Журнал',
-    sc.Name AS 'Научная область',
-    COALESCE(GROUP_CONCAT(DISTINCT a.Surname || ' ' || a.Name), '') AS 'Авторы'
+        // Фильтр после группировки сохраняет в строке всех соавторов.
+        return ExecuteDataTable(@"
+SELECT MIN(s.ArticleID) AS 'ID',
+       s.Title AS 'Название статьи',
+       s.PublicationDate AS 'Дата публикации',
+       s.Rating AS 'Рейтинг',
+       m.Name AS 'Журнал',
+       sc.Name AS 'Научная область',
+       GROUP_CONCAT(a.Surname || ' ' || a.Name, ', ') AS 'Авторы'
 FROM State s
 JOIN Magazine m ON m.JournalID = s.JournalID
 JOIN Scientific sc ON sc.ScienceFieldID = s.ScienceFieldID
 JOIN Author a ON a.AuthorID = s.AuthorID
-WHERE 1 = 1
-");
-
-        using var command = connection.CreateCommand();
-
-        if (!string.IsNullOrWhiteSpace(author))
-        {
-            sql.AppendLine(@"AND EXISTS (
-    SELECT 1
-    FROM State s_author
-    JOIN Author a_author ON a_author.AuthorID = s_author.AuthorID
-    WHERE s_author.Title = s.Title
-      AND s_author.PublicationDate = s.PublicationDate
-      AND s_author.Rating = s.Rating
-      AND s_author.JournalID = s.JournalID
-      AND s_author.ScienceFieldID = s.ScienceFieldID
-      AND (a_author.Name || ' ' || a_author.Surname LIKE @author
-           OR a_author.Surname || ' ' || a_author.Name LIKE @author)
-)");
-            command.Parameters.AddWithValue("@author", $"%{author.Trim()}%");
-        }
-
-        if (!string.IsNullOrWhiteSpace(academicTitle))
-        {
-            sql.AppendLine(@"AND EXISTS (
-    SELECT 1
-    FROM State s_title
-    JOIN Author a_title ON a_title.AuthorID = s_title.AuthorID
-    WHERE s_title.Title = s.Title
-      AND s_title.PublicationDate = s.PublicationDate
-      AND s_title.Rating = s.Rating
-      AND s_title.JournalID = s.JournalID
-      AND s_title.ScienceFieldID = s.ScienceFieldID
-      AND a_title.AcademicTitle LIKE @academicTitle
-)");
-            command.Parameters.AddWithValue("@academicTitle", $"%{academicTitle.Trim()}%");
-        }
-
-        if (minRating.HasValue)
-        {
-            sql.AppendLine("AND s.Rating >= @minRating");
-            command.Parameters.AddWithValue("@minRating", minRating.Value);
-        }
-
-        if (maxRating.HasValue)
-        {
-            sql.AppendLine("AND s.Rating <= @maxRating");
-            command.Parameters.AddWithValue("@maxRating", maxRating.Value);
-        }
-
-        if (!string.IsNullOrWhiteSpace(magazine))
-        {
-            sql.AppendLine("AND m.Name LIKE @magazine");
-            command.Parameters.AddWithValue("@magazine", $"%{magazine.Trim()}%");
-        }
-
-        sql.AppendLine(@"
+WHERE s.Rating BETWEEN @minRating AND @maxRating
+  AND contains_text(m.Name, @journal)
 GROUP BY s.Title, s.PublicationDate, s.Rating, m.Name, sc.Name
-ORDER BY s.PublicationDate DESC, s.Rating DESC;");
-
-        command.CommandText = sql.ToString();
-        using var reader = command.ExecuteReader();
-        return ReadReaderToDataTable(reader);
+HAVING MAX((contains_text(a.Surname || ' ' || a.Name, @author) OR contains_text(a.Name || ' ' || a.Surname, @author))
+           AND contains_text(a.AcademicTitle, @academicTitle)) = 1
+ORDER BY s.PublicationDate DESC, s.Rating DESC;",
+            new SqliteParameter("@author", author),
+            new SqliteParameter("@academicTitle", academicTitle),
+            new SqliteParameter("@minRating", minRating),
+            new SqliteParameter("@maxRating", maxRating),
+            new SqliteParameter("@journal", journal));
     }
 
     public static DataTable QueryArticlesByAuthorPeriod(string author, DateTime dateFrom, DateTime dateTo)
@@ -138,21 +77,10 @@ JOIN Magazine m ON m.JournalID = s.JournalID
 JOIN Scientific sc ON sc.ScienceFieldID = s.ScienceFieldID
 JOIN Author a ON a.AuthorID = s.AuthorID
 WHERE date(s.PublicationDate) BETWEEN date(@dateFrom) AND date(@dateTo)
-  AND EXISTS (
-      SELECT 1
-      FROM State s_author
-      JOIN Author target ON target.AuthorID = s_author.AuthorID
-      WHERE s_author.Title = s.Title
-        AND s_author.PublicationDate = s.PublicationDate
-        AND s_author.Rating = s.Rating
-        AND s_author.JournalID = s.JournalID
-        AND s_author.ScienceFieldID = s.ScienceFieldID
-        AND (target.Name || ' ' || target.Surname LIKE @author
-             OR target.Surname || ' ' || target.Name LIKE @author)
-  )
 GROUP BY s.Title, s.PublicationDate, s.Rating, m.Name, sc.Name
+HAVING MAX(contains_text(a.Surname || ' ' || a.Name, @author) OR contains_text(a.Name || ' ' || a.Surname, @author)) = 1
 ORDER BY s.PublicationDate;",
-            new SqliteParameter("@author", $"%{author.Trim()}%"),
+            new SqliteParameter("@author", author),
             new SqliteParameter("@dateFrom", dateFrom.ToString("yyyy-MM-dd")),
             new SqliteParameter("@dateTo", dateTo.ToString("yyyy-MM-dd")));
     }
@@ -179,11 +107,11 @@ JOIN State s2 ON s2.Title = s1.Title
 JOIN Author co ON co.AuthorID = s2.AuthorID
 JOIN Magazine m ON m.JournalID = s2.JournalID
 JOIN Scientific sc ON sc.ScienceFieldID = s2.ScienceFieldID
-WHERE (target.Name || ' ' || target.Surname LIKE @author
-       OR target.Surname || ' ' || target.Name LIKE @author)
+WHERE (contains_text(target.Name || ' ' || target.Surname, @author)
+       OR contains_text(target.Surname || ' ' || target.Name, @author))
   AND date(s1.PublicationDate) BETWEEN date(@dateFrom) AND date(@dateTo)
 ORDER BY co.Surname, co.Name, s2.PublicationDate;",
-            new SqliteParameter("@author", $"%{author.Trim()}%"),
+            new SqliteParameter("@author", author),
             new SqliteParameter("@dateFrom", dateFrom.ToString("yyyy-MM-dd")),
             new SqliteParameter("@dateTo", dateTo.ToString("yyyy-MM-dd")));
     }
@@ -202,11 +130,11 @@ FROM State s
 JOIN Magazine m ON m.JournalID = s.JournalID
 JOIN Scientific sc ON sc.ScienceFieldID = s.ScienceFieldID
 JOIN Author a ON a.AuthorID = s.AuthorID
-WHERE sc.Name LIKE @scienceField
+WHERE contains_text(sc.Name, @scienceField)
 GROUP BY s.Title, s.PublicationDate, s.Rating, m.Name, sc.Name
 ORDER BY s.Rating DESC, s.PublicationDate DESC
 LIMIT @topN;",
-            new SqliteParameter("@scienceField", $"%{scienceField.Trim()}%"),
+            new SqliteParameter("@scienceField", scienceField),
             new SqliteParameter("@topN", topN));
     }
 
@@ -216,16 +144,16 @@ LIMIT @topN;",
 SELECT
     sc.Name AS 'Научная область',
     m.Name AS 'Журнал',
-    COUNT(DISTINCT s.Title || '|' || s.PublicationDate || '|' || s.Rating || '|' || s.JournalID || '|' || s.ScienceFieldID) AS 'Количество статей'
-FROM State s
+    COUNT(*) AS 'Количество статей'
+FROM (SELECT DISTINCT Title, PublicationDate, Rating, JournalID, ScienceFieldID FROM State) s
 JOIN Magazine m ON m.JournalID = s.JournalID
 JOIN Scientific sc ON sc.ScienceFieldID = s.ScienceFieldID
-WHERE sc.Name LIKE @scienceField
-  AND m.Name LIKE @magazine
+WHERE contains_text(sc.Name, @scienceField)
+  AND contains_text(m.Name, @magazine)
   AND date(s.PublicationDate) BETWEEN date(@dateFrom) AND date(@dateTo)
 GROUP BY sc.Name, m.Name;",
-            new SqliteParameter("@scienceField", $"%{scienceField.Trim()}%"),
-            new SqliteParameter("@magazine", $"%{magazine.Trim()}%"),
+            new SqliteParameter("@scienceField", scienceField),
+            new SqliteParameter("@magazine", magazine),
             new SqliteParameter("@dateFrom", dateFrom.ToString("yyyy-MM-dd")),
             new SqliteParameter("@dateTo", dateTo.ToString("yyyy-MM-dd")));
     }
@@ -253,16 +181,21 @@ VALUES (@name, @surname, @academicTitle, @position);",
 
     public static void AddArticle(string title, DateTime publicationDate, int rating, int magazineId, int scienceFieldId, List<int> authorIds)
     {
-        using var connection = new SqliteConnection(ConnectionString);
+        using SqliteConnection connection = new SqliteConnection(ConnectionString());
         connection.Open();
-        EnableForeignKeys(connection);
-        using var transaction = connection.BeginTransaction();
+        using SqliteTransaction transaction = connection.BeginTransaction();
 
-        foreach (var authorId in authorIds.Distinct())
+        // По одной строке State на каждого отмеченного автора.
+        foreach (int authorId in authorIds)
         {
             ExecuteNonQuery(connection, transaction, @"
 INSERT INTO State(Title, PublicationDate, Rating, JournalID, ScienceFieldID, AuthorID)
-VALUES (@title, @publicationDate, @rating, @journalId, @scienceFieldId, @authorId);",
+SELECT @title, @publicationDate, @rating, @journalId, @scienceFieldId, @authorId
+WHERE NOT EXISTS (
+    SELECT 1 FROM State
+    WHERE Title = @title AND PublicationDate = @publicationDate AND Rating = @rating
+      AND JournalID = @journalId AND ScienceFieldID = @scienceFieldId AND AuthorID = @authorId
+);",
                 new SqliteParameter("@title", title.Trim()),
                 new SqliteParameter("@publicationDate", publicationDate.ToString("yyyy-MM-dd")),
                 new SqliteParameter("@rating", rating),
@@ -274,207 +207,80 @@ VALUES (@title, @publicationDate, @rating, @journalId, @scienceFieldId, @authorI
         transaction.Commit();
     }
 
-    public static DataTable GetLookupTable(string tableName, string displayColumn)
-    {
-        var sql = tableName switch
-        {
-            "Magazine" => "SELECT JournalID AS id, Name AS name FROM Magazine ORDER BY Name;",
-            "Scientific" => "SELECT ScienceFieldID AS id, Name AS name FROM Scientific ORDER BY Name;",
-            "Author" => "SELECT AuthorID AS id, Surname || ' ' || Name AS name FROM Author ORDER BY Surname, Name;",
-            _ => throw new ArgumentException("Неизвестная таблица для списка.")
-        };
 
-        return ExecuteDataTable(sql);
+    public static DataTable GetLookupTable(string tableName)
+    {
+        if (tableName == "Magazine")
+            return ExecuteDataTable("SELECT JournalID AS id, Name AS name FROM Magazine ORDER BY name;");
+        if (tableName == "Scientific")
+            return ExecuteDataTable("SELECT ScienceFieldID AS id, Name AS name FROM Scientific ORDER BY name;");
+        if (tableName == "Author")
+            return ExecuteDataTable("SELECT AuthorID AS id, Surname || ' ' || Name AS name FROM Author ORDER BY name;");
+        throw new ArgumentException("Неизвестный справочник.");
+    }
+
+    // Сравниваем русские буквы без учёта регистра.
+    private static bool ContainsText(string value, string search)
+    {
+        return value.IndexOf(search, StringComparison.OrdinalIgnoreCase) >= 0;
     }
 
     private static DataTable ExecuteDataTable(string sql, params SqliteParameter[] parameters)
     {
-        using var connection = new SqliteConnection(ConnectionString);
+        using SqliteConnection connection = new SqliteConnection(ConnectionString());
         connection.Open();
-        using var command = connection.CreateCommand();
+        connection.CreateFunction<string, string, bool>("contains_text", ContainsText);
+        using SqliteCommand command = connection.CreateCommand();
         command.CommandText = sql;
-        foreach (var parameter in parameters)
+        foreach (SqliteParameter parameter in parameters)
             command.Parameters.Add(parameter);
 
-        using var reader = command.ExecuteReader();
+        using SqliteDataReader reader = command.ExecuteReader();
         return ReadReaderToDataTable(reader);
     }
 
     private static DataTable ReadReaderToDataTable(SqliteDataReader reader)
     {
-        var table = new DataTable();
+        DataTable table = new DataTable();
 
         for (int i = 0; i < reader.FieldCount; i++)
-            table.Columns.Add(reader.GetName(i), typeof(string));
+        {
+            string name = reader.GetName(i);
+            if (name == "Рейтинг" || name == "Количество статей" || name == "id" || name == "ID")
+                table.Columns.Add(name, typeof(int));
+            else
+                table.Columns.Add(name);
+        }
 
         while (reader.Read())
         {
-            var row = table.NewRow();
+            DataRow row = table.NewRow();
             for (int i = 0; i < reader.FieldCount; i++)
-                row[i] = reader.IsDBNull(i) ? string.Empty : Convert.ToString(reader.GetValue(i)) ?? string.Empty;
+                row[i] = reader.GetValue(i);
             table.Rows.Add(row);
         }
 
         return table;
     }
 
-    private static void EnableForeignKeys(SqliteConnection connection)
-    {
-        using var pragma = connection.CreateCommand();
-        pragma.CommandText = "PRAGMA foreign_keys = ON;";
-        pragma.ExecuteNonQuery();
-    }
-
     private static void ExecuteNonQuery(string sql, params SqliteParameter[] parameters)
     {
-        using var connection = new SqliteConnection(ConnectionString);
+        using SqliteConnection connection = new SqliteConnection(ConnectionString());
         connection.Open();
-        EnableForeignKeys(connection);
-        using var command = connection.CreateCommand();
+        using SqliteCommand command = connection.CreateCommand();
         command.CommandText = sql;
-        foreach (var parameter in parameters)
+        foreach (SqliteParameter parameter in parameters)
             command.Parameters.Add(parameter);
         command.ExecuteNonQuery();
     }
 
     private static void ExecuteNonQuery(SqliteConnection connection, SqliteTransaction transaction, string sql, params SqliteParameter[] parameters)
     {
-        using var command = connection.CreateCommand();
+        using SqliteCommand command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = sql;
-        foreach (var parameter in parameters)
+        foreach (SqliteParameter parameter in parameters)
             command.Parameters.Add(parameter);
         command.ExecuteNonQuery();
     }
-
-    private static void SeedMagazines(SqliteConnection connection, SqliteTransaction transaction)
-    {
-        string[] magazines =
-        {
-            "Вестник университета",
-            "Современная наука",
-            "Физика и технологии",
-            "Биомедицинские исследования",
-            "Философский журнал"
-        };
-
-        foreach (var item in magazines)
-        {
-            ExecuteNonQuery(connection, transaction,
-                "INSERT INTO Magazine(Name) VALUES (@name);",
-                new SqliteParameter("@name", item));
-        }
-    }
-
-    private static void SeedScientificFields(SqliteConnection connection, SqliteTransaction transaction)
-    {
-        string[] fields =
-        {
-            "Квантовая оптика",
-            "Молекулярная физика",
-            "Генная инженерия",
-            "Философия науки",
-            "Информационные технологии",
-            "Математическое моделирование"
-        };
-
-        foreach (var item in fields)
-        {
-            ExecuteNonQuery(connection, transaction,
-                "INSERT INTO Scientific(Name) VALUES (@name);",
-                new SqliteParameter("@name", item));
-        }
-    }
-
-    private static void SeedAuthors(SqliteConnection connection, SqliteTransaction transaction)
-    {
-        var authors = new (string Name, string Surname, string AcademicTitle, string Position)[]
-        {
-            ("Иван", "Петров", "Доцент", "Доцент кафедры"),
-            ("Анна", "Соколова", "Профессор", "Профессор кафедры"),
-            ("Дмитрий", "Кузнецов", "Кандидат наук", "Научный сотрудник"),
-            ("Елена", "Иванова", "Доктор наук", "Заведующий лабораторией"),
-            ("Сергей", "Орлов", "Старший научный сотрудник", "Научный сотрудник"),
-            ("Мария", "Волкова", "Доцент", "Преподаватель"),
-            ("Олег", "Смирнов", "Профессор", "Доцент кафедры"),
-            ("Наталья", "Федорова", "Кандидат наук", "Преподаватель")
-        };
-
-        foreach (var author in authors)
-        {
-            ExecuteNonQuery(connection, transaction, @"
-INSERT INTO Author(Name, Surname, AcademicTitle, Position)
-VALUES (@name, @surname, @academicTitle, @position);",
-                new SqliteParameter("@name", author.Name),
-                new SqliteParameter("@surname", author.Surname),
-                new SqliteParameter("@academicTitle", author.AcademicTitle),
-                new SqliteParameter("@position", author.Position));
-        }
-    }
-
-    private static void SeedStates(SqliteConnection connection, SqliteTransaction transaction)
-    {
-        var states = new[]
-        {
-            new { Title = "Квантовые эффекты в оптических системах", Date = "2022-03-15", Rating = 88, JournalId = 3, ScienceId = 1, Authors = new[] { 1, 2 } },
-            new { Title = "Методы молекулярного анализа сложных структур", Date = "2022-09-21", Rating = 76, JournalId = 2, ScienceId = 2, Authors = new[] { 3, 5 } },
-            new { Title = "Современные подходы к генной инженерии", Date = "2023-01-10", Rating = 95, JournalId = 4, ScienceId = 3, Authors = new[] { 4, 6 } },
-            new { Title = "Философия науки в эпоху цифровизации", Date = "2023-04-18", Rating = 67, JournalId = 5, ScienceId = 4, Authors = new[] { 2, 8 } },
-            new { Title = "Моделирование распределенных информационных систем", Date = "2023-06-09", Rating = 91, JournalId = 1, ScienceId = 5, Authors = new[] { 1, 7, 8 } },
-            new { Title = "Новые методы численного моделирования", Date = "2024-02-12", Rating = 83, JournalId = 2, ScienceId = 6, Authors = new[] { 7, 3 } },
-            new { Title = "Биофизические аспекты редактирования генома", Date = "2024-05-30", Rating = 98, JournalId = 4, ScienceId = 3, Authors = new[] { 4, 5, 6 } },
-            new { Title = "Интеллектуальный анализ научных публикаций", Date = "2024-11-08", Rating = 89, JournalId = 1, ScienceId = 5, Authors = new[] { 1, 2, 7 } },
-            new { Title = "Теоретические основания междисциплинарных исследований", Date = "2025-01-19", Rating = 73, JournalId = 5, ScienceId = 4, Authors = new[] { 8, 2 } },
-            new { Title = "Алгоритмы обработки экспериментальных данных", Date = "2025-03-03", Rating = 86, JournalId = 1, ScienceId = 6, Authors = new[] { 3, 7 } }
-        };
-
-        foreach (var state in states)
-        {
-            foreach (var authorId in state.Authors.Distinct())
-            {
-                ExecuteNonQuery(connection, transaction, @"
-INSERT INTO State(Title, PublicationDate, Rating, JournalID, ScienceFieldID, AuthorID)
-VALUES (@title, @date, @rating, @journalId, @scienceId, @authorId);",
-                    new SqliteParameter("@title", state.Title),
-                    new SqliteParameter("@date", state.Date),
-                    new SqliteParameter("@rating", state.Rating),
-                    new SqliteParameter("@journalId", state.JournalId),
-                    new SqliteParameter("@scienceId", state.ScienceId),
-                    new SqliteParameter("@authorId", authorId));
-            }
-        }
-    }
-
-    private static string GetSchemaSql() => @"
-CREATE TABLE Magazine(
-    JournalID INTEGER PRIMARY KEY AUTOINCREMENT,
-    Name TEXT NOT NULL UNIQUE
-);
-
-CREATE TABLE Scientific(
-    ScienceFieldID INTEGER PRIMARY KEY AUTOINCREMENT,
-    Name TEXT NOT NULL UNIQUE
-);
-
-CREATE TABLE Author(
-    AuthorID INTEGER PRIMARY KEY AUTOINCREMENT,
-    Name TEXT NOT NULL,
-    Surname TEXT NOT NULL,
-    AcademicTitle TEXT NOT NULL,
-    Position TEXT NOT NULL
-);
-
-CREATE TABLE State(
-    ArticleID INTEGER PRIMARY KEY AUTOINCREMENT,
-    Title TEXT NOT NULL,
-    PublicationDate TEXT NOT NULL,
-    Rating INTEGER NOT NULL CHECK(Rating >= 0 AND Rating <= 100),
-    JournalID INTEGER NOT NULL,
-    ScienceFieldID INTEGER NOT NULL,
-    AuthorID INTEGER NOT NULL,
-    FOREIGN KEY (JournalID) REFERENCES Magazine(JournalID),
-    FOREIGN KEY (ScienceFieldID) REFERENCES Scientific(ScienceFieldID),
-    FOREIGN KEY (AuthorID) REFERENCES Author(AuthorID)
-);
-";
 }

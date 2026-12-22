@@ -1,8 +1,16 @@
-namespace ScientificArticlesDBAdmin;
+﻿namespace ScientificArticlesDBAdmin;
 
 public static class AppData
 {
-    // БД лежит в папке проекта Data, а не в bin/Debug.
-    public static readonly string DatabasePath = Path.GetFullPath(
-        Path.Combine(AppContext.BaseDirectory, @"..\..\..\Data\articles.db"));
+    public static readonly string ScriptPath = Path.Combine(AppContext.BaseDirectory, "Data", "articles.sql");
+    public static readonly string DatabasePath = GetDatabasePath();
+
+    private static string GetDatabasePath()
+    {
+        string project = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", ".."));
+        if (File.Exists(Path.Combine(project, "ScientificArticlesDBAdmin.csproj")))
+            return Path.Combine(project, "Data", "articles.db");
+
+        return Path.Combine(AppContext.BaseDirectory, "Data", "articles.db");
+    }
 }
